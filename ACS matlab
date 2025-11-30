@@ -1,0 +1,83 @@
+function class = apneaDetection(data)
+% Function for apnea detection from a one-minute recording
+% Input:
+%   data: structure containing the signals (PPG and ECG)
+% Output:
+%   class: 0 = no apnea, 1 = apnea detected
+fs = 256;
+%% === Load Pre-trained Model ===
+persistent Mdl
+if isempty(Mdl)
+    tmp = load('apnea_model.mat'); % load the saved model
+    Mdl = tmp.Mdl;                 % extract the model object
+end
+%% --- PPG ---
+PPG = data.PPG;
+% Band-pass filter 0.5–6 Hz
+[b,a] = butter(3,[0.5 6]/(fs/2));
+PPG_filt = filtfilt(b,a,PPG);
+% Envelope using Hilbert transform
+env_PPG = abs(hilbert(PPG_filt));
+env_PPG = movmean(env_PPG, round(5*fs));  % smooth over 5 s
+% === PPG Features ===
+fPPG = [ ...
+    std(env_PPG), ...                     % 1 - amplitude variability
+    max(env_PPG), ...                     % 2 - maximum amplitude
+    sqrt(mean(diff(env_PPG).^2))];        % 3 - RMS dynamics
+%% --- PRV from PPG ---
+% Pulse Peak detection
+[peaks, locs] = findpeaks(PPG_filt, ...
+    'MinPeakHeight',0.5*max(PPG_filt), ...
+    'MinPeakDistance',0.5*fs);
+if length(locs) > 1
+    IPI = diff(locs)/fs;       % inter-pulse intervals [s]
+    PR = 60./IPI;              % beats per minute
+    fPRV = [ ...
+        mean(PR), ...                        % 4 - average PR
+        sqrt(mean(diff(PR).^2))];            % 5 - RMS dynamics
+else
+    fPRV = [0,0];
+end
+%% --- ECG ---
+if isfield(data,'EKG')
+    ECG = data.EKG;
+    [b,a] = butter(3,[0.5 40]/(fs/2));
+    ECG_filt = filtfilt(b,a,ECG);
+    ECG_filt = -ECG_filt;  % invert polarity
+    minPeakHeight = 0.5*max(ECG_filt);
+    % R-peak detection
+    [peaksECG, locsECG] = findpeaks(ECG_filt, ...
+        'MinPeakHeight',minPeakHeight, ...
+        'MinPeakDistance',0.3*fs);
+    if length(locsECG) > 1
+        % R-peak amplitude envelope (ECG-derived respiration effect)
+        env_ECG = interp1(locsECG, peaksECG, ...
+            1:length(ECG_filt), 'spline');
+        fECG = [ ...
+            mean(env_ECG), ...    % 6
+            median(env_ECG), ...  % 7
+            std(env_ECG), ...     % 8
+            min(env_ECG)];        % 9
+        % === Poincaré SD1 and SD2 ===
+        if numel(locsECG) > 2
+            RR = diff(locsECG)/fs;           % RR intervals [s]
+            RR1 = RR(1:end-1);
+            RR2 = RR(2:end);
+            SD1 = sqrt(0.5) * std(RR2 - RR1);            % short-term variability
+            SD2 = sqrt(2*std(RR).^2 - SD1^2);            % long-term variability
+        else
+            [SD1, SD2] = deal(0);
+        end
+    else
+        fECG = zeros(1,4);
+        [SD1, SD2] = deal(0);
+    end
+else
+    fECG = zeros(1,4);
+    [SD1, SD2] = deal(0);
+end
+%% --- Combine All Features ---
+features = [fPPG, fPRV, fECG, SD1, SD2];
+%% --- Predict Class ---
+class = predict(Mdl, features);
+end
